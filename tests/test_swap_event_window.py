@@ -155,6 +155,115 @@ class TestSwapEventWindow(unittest.TestCase):
         with self.assertRaises(ValueError):
             WindowSpec(start_ts=2100, end_ts=2000)
 
+    def test_recency_decay_tracks_congestion_onset_without_uniform_drag(self) -> None:
+        """decayed mean follows fresh congestion readings instead of being dragged by stale calm ones."""
+        events = [
+            self._event("calm-1", "ST-ONSET", 1150, bays=14.0, queue=1.0, wait=120.0),
+            self._event("calm-2", "ST-ONSET", 1350, bays=14.0, queue=1.0, wait=120.0),
+            self._event("calm-3", "ST-ONSET", 1550, bays=14.0, queue=1.0, wait=120.0),
+            self._event("rush-1", "ST-ONSET", 1850, bays=2.0, queue=12.0, wait=900.0),
+            self._event("rush-2", "ST-ONSET", 1950, bays=2.0, queue=12.0, wait=900.0),
+        ]
+        snapshot = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"recency_decay_half_life_sec": 300},
+            updated_at=2000,
+        )
+        feat = self.service.assemble_single_station(
+            "ST-ONSET", "zone-chaoyang-cbd", events, request_ts=2000, window_sec=900, snapshot=snapshot
+        )
+        self.assertEqual(feat.weighting_mode, "exp_recency_decay")
+        self.assertEqual(feat.recency_decay_half_life_sec, 300.0)
+        # Uniform mean 5.4 is dragged down by stale calm readings; latest-only 12.0
+        # would amplify transient jitter. Decay must land strictly in between.
+        self.assertAlmostEqual(feat.canonical_features["queue_length"], 8.594455, places=6)
+        self.assertGreater(feat.canonical_features["queue_length"], 5.4)
+        self.assertLess(feat.canonical_features["queue_length"], 12.0)
+        self.assertAlmostEqual(feat.canonical_features["queue_wait_sec"], 658.515925, places=6)
+
+    def test_recency_decay_half_life_is_bound_to_schema_generation(self) -> None:
+        """the same fixed events rebuilt under a new generation with a different half-life shift the mean."""
+        events = [
+            self._event("old", "ST-GEN", 1200, bays=12.0, queue=2.0, wait=150.0),
+            self._event("new", "ST-GEN", 1600, bays=4.0, queue=8.0, wait=450.0),
+        ]
+        snap_g2 = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"recency_decay_half_life_sec": 400},
+            updated_at=2000,
+        )
+        feat_g2 = self.service.assemble_single_station(
+            "ST-GEN", "zone-chaoyang-cbd", events, request_ts=2000, window_sec=900, snapshot=snap_g2
+        )
+        self.assertAlmostEqual(feat_g2.canonical_features["full_charged_bays"], 6.666667, places=6)
+
+        snap_g3 = self.schema_svc.evolve_generation(
+            expected_generation=2,
+            schema_version="v2.2",
+            operator_params={"recency_decay_half_life_sec": 120},
+            updated_at=2100,
+        )
+        feat_g3 = self.service.assemble_single_station(
+            "ST-GEN", "zone-chaoyang-cbd", events, request_ts=2000, window_sec=900, snapshot=snap_g3
+        )
+        self.assertAlmostEqual(feat_g3.canonical_features["full_charged_bays"], 4.722063, places=6)
+        self.assertNotEqual(snap_g2.param_digest, snap_g3.param_digest)
+        self.assertNotEqual(feat_g2.feature_fingerprint, feat_g3.feature_fingerprint)
+
+    def test_non_positive_half_life_keeps_uniform_mean(self) -> None:
+        events = [
+            self._event("old", "ST-UNI", 1200, bays=12.0, queue=2.0, wait=150.0),
+            self._event("new", "ST-UNI", 1600, bays=4.0, queue=8.0, wait=450.0),
+        ]
+        feat = self.service.assemble_single_station(
+            "ST-UNI", "zone-chaoyang-cbd", events, request_ts=2000, window_sec=900
+        )
+        self.assertEqual(feat.weighting_mode, "uniform")
+        self.assertEqual(feat.recency_decay_half_life_sec, 0.0)
+        self.assertAlmostEqual(feat.canonical_features["full_charged_bays"], 8.0, places=6)
+        self.assertAlmostEqual(feat.canonical_features["queue_length"], 5.0, places=6)
+
+    def test_recency_decay_preserves_single_vs_shuffled_batch_invariance(self) -> None:
+        """decay weights depend only on event_ts, never on arrival order or peer stations."""
+        snapshot = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"recency_decay_half_life_sec": 300},
+            updated_at=2000,
+        )
+        events = [
+            self._event("a1", "ST-A", 1200, bays=11.0, queue=2.0, wait=150.0),
+            self._event("a2", "ST-A", 1500, bays=9.0, queue=4.0, wait=310.0),
+            self._event("a3", "ST-A", 1800, bays=7.0, queue=6.0, wait=420.0),
+            self._event("b1", "ST-B", 1300, bays=2.0, queue=15.0, wait=900.0),
+            self._event("b2", "ST-B", 1700, bays=1.0, queue=18.0, wait=1100.0),
+        ]
+        single_a = self.service.assemble_single_station(
+            station_id="ST-A",
+            zone_id="zone-chaoyang-cbd",
+            raw_events=[e for e in events if e["station_id"] == "ST-A"],
+            request_ts=2000,
+            window_sec=900,
+            snapshot=snapshot,
+        )
+        shuffled = list(events)
+        rng = random.Random(7)
+        rng.shuffle(shuffled)
+        batch = self.service.assemble_batch(
+            station_zones={"ST-A": "zone-chaoyang-cbd", "ST-B": "zone-chaoyang-cbd"},
+            raw_events=shuffled,
+            request_ts=2000,
+            window_sec=900,
+            snapshot=snapshot,
+        )
+        batch_a = batch.station_features["ST-A"]
+        self.assertEqual(batch.recency_decay_half_life_sec, 300.0)
+        self.assertEqual(single_a.canonical_features, batch_a.canonical_features)
+        self.assertEqual(single_a.auxiliary_stats, batch_a.auxiliary_stats)
+        self.assertEqual(single_a.feature_fingerprint, batch_a.feature_fingerprint)
+
 
 if __name__ == "__main__":
     unittest.main()

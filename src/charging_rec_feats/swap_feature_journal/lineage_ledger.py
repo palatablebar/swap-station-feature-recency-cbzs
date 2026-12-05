@@ -42,8 +42,11 @@ class LineageLedger:
         """Run zero-leakage, generation alignment, finite-metric, and cache consistency checks."""
         checks: list[ReconciliationCheck] = []
 
-        # Check 1: Zero future event crossings inside admitted slices.
+        # Check 1: Zero future event crossings inside admitted slices. Late telemetry
+        # admitted within the generation-bound grace window is legitimate; only events
+        # whose label availability exceeds decision_ts + grace count as violations here.
         allow_equal = bool(snapshot.operator_params.get("allow_boundary_equal", False))
+        grace_sec = max(0, int(getattr(fence_report, "late_arrival_grace_sec", 0)))
         leaked_inside_admitted: list[str] = []
         for sid, slc in sorted(fence_report.slices_by_station.items()):
             for rec in slc.admitted_events:
@@ -52,14 +55,20 @@ class LineageLedger:
                     if allow_equal
                     else rec.event_ts >= slc.decision_ts
                 )
-                if crossed or rec.label_available_ts > slc.decision_ts:
+                if crossed or rec.label_available_ts > slc.decision_ts + grace_sec:
                     leaked_inside_admitted.append(f"{sid}:{rec.event_id}")
+        future_blocked = fence_report.total_future_leakage_blocked
+        late_blocked = fence_report.total_late_arrival_blocked
         checks.append(
             ReconciliationCheck(
                 check_name="zero_future_leakage",
                 passed=len(leaked_inside_admitted) == 0,
                 detail=(
-                    f"0 admitted future crossings ({fence_report.total_leaked_blocked} blocked by fence)"
+                    (
+                        f"0 admitted future crossings ({future_blocked} future-leakage + "
+                        f"{late_blocked} late-arrival beyond grace blocked by fence, "
+                        f"{fence_report.total_grace_period_admitted} within-grace late admitted)"
+                    )
                     if not leaked_inside_admitted
                     else f"future leakage detected: {', '.join(leaked_inside_admitted[:5])}"
                 ),
@@ -152,6 +161,9 @@ class LineageLedger:
             tier_breakdown=tier_breakdown,
             cache_hits=cache_hits,
             cache_misses=cache_misses,
+            future_leakage_blocked=fence_report.total_future_leakage_blocked,
+            late_arrival_blocked=fence_report.total_late_arrival_blocked,
+            grace_period_admitted=fence_report.total_grace_period_admitted,
         )
 
     def persist_and_export(
@@ -209,8 +221,9 @@ class LineageLedger:
                     schema_generation, param_digest, station_count,
                     leaked_events_blocked, empty_buckets_count, ood_rejected_count,
                     fallback_count, cache_hits, cache_misses, reconciled_ok,
-                    payload_digest, export_path, recorded_at, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    payload_digest, export_path, recorded_at, summary_json,
+                    future_leakage_blocked, late_arrival_blocked, grace_period_admitted
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(batch_id) DO UPDATE SET
                     schema_generation = excluded.schema_generation,
                     param_digest = excluded.param_digest,
@@ -225,7 +238,10 @@ class LineageLedger:
                     payload_digest = excluded.payload_digest,
                     export_path = excluded.export_path,
                     recorded_at = excluded.recorded_at,
-                    summary_json = excluded.summary_json;
+                    summary_json = excluded.summary_json,
+                    future_leakage_blocked = excluded.future_leakage_blocked,
+                    late_arrival_blocked = excluded.late_arrival_blocked,
+                    grace_period_admitted = excluded.grace_period_admitted;
                 """,
                 (
                     batch_id,
@@ -246,6 +262,9 @@ class LineageLedger:
                     export_path_str,
                     ts,
                     summary_json,
+                    reconciliation.future_leakage_blocked,
+                    reconciliation.late_arrival_blocked,
+                    reconciliation.grace_period_admitted,
                 ),
             )
 
@@ -268,6 +287,9 @@ class LineageLedger:
             export_path=export_path_str,
             recorded_at=ts,
             summary=summary_obj,
+            future_leakage_blocked=reconciliation.future_leakage_blocked,
+            late_arrival_blocked=reconciliation.late_arrival_blocked,
+            grace_period_admitted=reconciliation.grace_period_admitted,
         )
 
     def fetch_recent(self, limit: int = 20) -> list[BatchLineageRecord]:
@@ -305,6 +327,7 @@ class LineageLedger:
 
     @staticmethod
     def _row_to_record(row: Any) -> BatchLineageRecord:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return BatchLineageRecord(
             batch_id=str(row["batch_id"]),
             request_ts=int(row["request_ts"]),
@@ -324,4 +347,13 @@ class LineageLedger:
             export_path=str(row["export_path"]),
             recorded_at=int(row["recorded_at"]),
             summary=json.loads(row["summary_json"]),
+            future_leakage_blocked=(
+                int(row["future_leakage_blocked"]) if "future_leakage_blocked" in keys else 0
+            ),
+            late_arrival_blocked=(
+                int(row["late_arrival_blocked"]) if "late_arrival_blocked" in keys else 0
+            ),
+            grace_period_admitted=(
+                int(row["grace_period_admitted"]) if "grace_period_admitted" in keys else 0
+            ),
         )

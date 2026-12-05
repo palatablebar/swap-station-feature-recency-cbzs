@@ -37,6 +37,9 @@ class ReconciliationReport:
     tier_breakdown: dict[str, int]
     cache_hits: int
     cache_misses: int
+    future_leakage_blocked: int = 0
+    late_arrival_blocked: int = 0
+    grace_period_admitted: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +48,9 @@ class ReconciliationReport:
             "checks": [chk.to_dict() for chk in self.checks],
             "station_count": self.station_count,
             "leaked_events_blocked": self.leaked_events_blocked,
+            "future_leakage_blocked": self.future_leakage_blocked,
+            "late_arrival_blocked": self.late_arrival_blocked,
+            "grace_period_admitted": self.grace_period_admitted,
             "empty_buckets_count": self.empty_buckets_count,
             "ood_rejected_count": self.ood_rejected_count,
             "fallback_count": self.fallback_count,
@@ -76,6 +82,9 @@ class BatchLineageRecord:
     export_path: str
     recorded_at: int
     summary: dict[str, Any] = field(default_factory=dict)
+    future_leakage_blocked: int = 0
+    late_arrival_blocked: int = 0
+    grace_period_admitted: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +96,9 @@ class BatchLineageRecord:
             "param_digest": self.param_digest,
             "station_count": self.station_count,
             "leaked_events_blocked": self.leaked_events_blocked,
+            "future_leakage_blocked": self.future_leakage_blocked,
+            "late_arrival_blocked": self.late_arrival_blocked,
+            "grace_period_admitted": self.grace_period_admitted,
             "empty_buckets_count": self.empty_buckets_count,
             "ood_rejected_count": self.ood_rejected_count,
             "fallback_count": self.fallback_count,

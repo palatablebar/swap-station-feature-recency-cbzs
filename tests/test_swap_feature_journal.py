@@ -224,6 +224,113 @@ class TestSwapFeatureJournal(unittest.TestCase):
         recent = self.journal_svc.list_recent_batches(limit=5)
         self.assertEqual([r.batch_id for r in recent], ["b-2", "b-1"])
 
+    def _fence_with_late_and_future(self, snapshot):
+        bridged = self.schema_svc.bridge_batch(
+            [
+                {
+                    "event_id": "ok",
+                    "station_id": "ST-01",
+                    "zone_id": "zone-chaoyang-cbd",
+                    "event_ts": 1500,
+                    "label_available_ts": 1520,
+                    "full_charged_bays": 9.0,
+                },
+                {
+                    "event_id": "late-backfill",
+                    "station_id": "ST-01",
+                    "zone_id": "zone-chaoyang-cbd",
+                    "event_ts": 1950,
+                    "label_available_ts": 2090,
+                    "full_charged_bays": 8.0,
+                },
+                {
+                    "event_id": "future",
+                    "station_id": "ST-01",
+                    "zone_id": "zone-chaoyang-cbd",
+                    "event_ts": 2100,
+                    "label_available_ts": 2110,
+                    "full_charged_bays": 1.0,
+                },
+            ],
+            snapshot=snapshot,
+        )
+        return self.fence_svc.fence_batch(
+            {"ST-01": "zone-chaoyang-cbd"}, bridged, window_start=1100, decision_ts=2000, snapshot=snapshot
+        )
+
+    def test_reconcile_books_late_arrival_separately_from_future_leakage(self) -> None:
+        """late telemetry beyond grace and genuine future leakage land in separate ledger columns."""
+        snap = self.schema_svc.current_snapshot()
+        fence = self._fence_with_late_and_future(snap)
+        resolved = {"ST-01": self._resolved("ST-01", snap.generation, snap.param_digest)}
+        rec, report = self.journal_svc.record_reconciled_batch(
+            batch_id="lot-late-split",
+            request_ts=2000,
+            window_start=1100,
+            window_end=2000,
+            snapshot=snap,
+            fence_report=fence,
+            resolved_map=resolved,
+            cache_decisions={},
+            ood_rejected_station_ids=set(),
+            recorded_at=2000,
+        )
+        self.assertTrue(report.reconciled_ok)
+        self.assertEqual(report.leaked_events_blocked, 2)
+        self.assertEqual(report.future_leakage_blocked, 1)
+        self.assertEqual(report.late_arrival_blocked, 1)
+        self.assertEqual(report.grace_period_admitted, 0)
+        self.assertEqual(rec.future_leakage_blocked, 1)
+        self.assertEqual(rec.late_arrival_blocked, 1)
+        recent = {r.batch_id: r for r in self.journal_svc.list_recent_batches(limit=5)}
+        self.assertEqual(recent["lot-late-split"].future_leakage_blocked, 1)
+        self.assertEqual(recent["lot-late-split"].late_arrival_blocked, 1)
+        self.assertEqual(recent["lot-late-split"].grace_period_admitted, 0)
+
+    def test_within_grace_late_arrival_passes_zero_leakage_check(self) -> None:
+        """a backfilled reading inside the grace window is admitted without tripping reconciliation."""
+        evolved = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"late_arrival_grace_sec": 120},
+            updated_at=2000,
+        )
+        bridged = self.schema_svc.bridge_batch(
+            [
+                {
+                    "event_id": "grace-late",
+                    "station_id": "ST-01",
+                    "zone_id": "zone-chaoyang-cbd",
+                    "event_ts": 1950,
+                    "label_available_ts": 2060,
+                    "full_charged_bays": 8.0,
+                },
+            ],
+            snapshot=evolved,
+        )
+        fence = self.fence_svc.fence_batch(
+            {"ST-01": "zone-chaoyang-cbd"}, bridged, window_start=1100, decision_ts=2000, snapshot=evolved
+        )
+        resolved = {"ST-01": self._resolved("ST-01", evolved.generation, evolved.param_digest)}
+        _, report = self.journal_svc.record_reconciled_batch(
+            batch_id="lot-grace-ok",
+            request_ts=2000,
+            window_start=1100,
+            window_end=2000,
+            snapshot=evolved,
+            fence_report=fence,
+            resolved_map=resolved,
+            cache_decisions={},
+            ood_rejected_station_ids=set(),
+            recorded_at=2000,
+        )
+        self.assertEqual(report.grace_period_admitted, 1)
+        self.assertEqual(report.late_arrival_blocked, 0)
+        self.assertEqual(report.future_leakage_blocked, 0)
+        chk = next(c for c in report.checks if c.check_name == "zero_future_leakage")
+        self.assertTrue(chk.passed)
+        self.assertTrue(report.reconciled_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

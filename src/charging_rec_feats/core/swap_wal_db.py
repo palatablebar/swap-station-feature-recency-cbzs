@@ -177,13 +177,36 @@ class SwapWalStore:
                 payload_digest TEXT NOT NULL,
                 export_path TEXT NOT NULL,
                 recorded_at INTEGER NOT NULL,
-                summary_json TEXT NOT NULL
+                summary_json TEXT NOT NULL,
+                future_leakage_blocked INTEGER NOT NULL DEFAULT 0,
+                late_arrival_blocked INTEGER NOT NULL DEFAULT 0,
+                grace_period_admitted INTEGER NOT NULL DEFAULT 0
             );
             """,
         )
         with self.transaction() as conn:
             for stmt in ddl_statements:
                 conn.execute(stmt)
+            self._migrate_lineage_journal_columns(conn)
+
+    @staticmethod
+    def _migrate_lineage_journal_columns(conn: sqlite3.Connection) -> None:
+        """Add late-arrival accounting columns to pre-existing lineage tables.
+
+        Keeps databases created before the late-arrival/future-leakage split
+        loadable: missing columns are backfilled with additive ALTER TABLE
+        statements defaulting to 0.
+        """
+        existing = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(feature_lineage_journal);").fetchall()
+        }
+        for column in ("future_leakage_blocked", "late_arrival_blocked", "grace_period_admitted"):
+            if column not in existing:
+                conn.execute(
+                    f"ALTER TABLE feature_lineage_journal "
+                    f"ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+                )
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected 'wal')."""

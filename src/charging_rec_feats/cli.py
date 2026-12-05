@@ -49,6 +49,8 @@ def _build_parser() -> argparse.ArgumentParser:
     evolve_p.add_argument("--schema-version", required=True)
     evolve_p.add_argument("--window-sec", type=int, default=None)
     evolve_p.add_argument("--ood-z-threshold", type=float, default=None)
+    evolve_p.add_argument("--recency-decay-half-life-sec", type=float, default=None)
+    evolve_p.add_argument("--late-arrival-grace-sec", type=int, default=None)
     evolve_p.add_argument("--change-note", default="cli schema evolution")
     evolve_p.add_argument("--updated-by", default="cli-operator")
 
@@ -124,6 +126,10 @@ def _execute_persistent_command(args: argparse.Namespace, db_path: Path) -> tupl
             params["window_sec"] = int(args.window_sec)
         if args.ood_z_threshold is not None:
             params["ood_z_threshold"] = float(args.ood_z_threshold)
+        if args.recency_decay_half_life_sec is not None:
+            params["recency_decay_half_life_sec"] = float(args.recency_decay_half_life_sec)
+        if args.late_arrival_grace_sec is not None:
+            params["late_arrival_grace_sec"] = int(args.late_arrival_grace_sec)
         try:
             outcome = pipeline.evolve_schema(
                 expected_generation=args.expected_generation,

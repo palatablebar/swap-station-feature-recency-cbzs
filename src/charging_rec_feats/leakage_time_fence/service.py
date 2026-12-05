@@ -26,6 +26,13 @@ class LeakageTimeFenceService:
         allow_equal = bool(
             snapshot.operator_params.get("allow_boundary_equal", self._base_config.allow_boundary_equal)
         )
+        # Late-arrival grace is generation-bound: operator params evolved through CAS
+        # take precedence so the grace window tracks the active feature generation.
+        grace_sec = int(
+            snapshot.operator_params.get(
+                "late_arrival_grace_sec", self._base_config.late_arrival_grace_sec
+            )
+        )
         cfg = FencePolicyConfig(
             allow_boundary_equal=allow_equal,
             require_label_available_before_decision=(
@@ -34,6 +41,7 @@ class LeakageTimeFenceService:
             max_allowed_clock_skew_sec=self._base_config.max_allowed_clock_skew_sec,
             empty_bucket_default_wait_sec=self._base_config.empty_bucket_default_wait_sec,
             empty_bucket_default_bays=self._base_config.empty_bucket_default_bays,
+            late_arrival_grace_sec=max(0, grace_sec),
         )
         return PointInTimeGuard(cfg)
 

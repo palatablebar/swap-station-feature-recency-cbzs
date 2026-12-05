@@ -29,7 +29,23 @@ class SwapEventWindowService:
         window_cfg = (policy or {}).get("window", {})
         self._default_window_sec = int(window_cfg.get("default_window_sec", 900))
         self._dedup_by_event_id = bool(window_cfg.get("dedup_by_event_id", True))
+        self._default_recency_half_life_sec = float(
+            window_cfg.get("recency_decay_half_life_sec", 0.0)
+        )
         self._aggregator = HalfOpenWindowAggregator()
+
+    def _resolve_recency_half_life(self, snapshot: SchemaGenerationSnapshot) -> float:
+        """Resolve the recency decay half-life bound to the active schema generation.
+
+        Operator params carried by the WAL schema generation take precedence so the
+        decay takes effect per feature generation (and flows into param_digest and
+        cache keys); the static policy default is the fallback. Non-positive values
+        disable decay (uniform mean).
+        """
+        raw = snapshot.operator_params.get(
+            "recency_decay_half_life_sec", self._default_recency_half_life_sec
+        )
+        return max(0.0, float(raw))
 
     def build_window_spec(
         self,
@@ -71,7 +87,9 @@ class SwapEventWindowService:
             decision_ts=window.end_ts,
             snapshot=active,
         )
-        return self._aggregator.aggregate_station_slice(fenced, window)
+        return self._aggregator.aggregate_station_slice(
+            fenced, window, recency_half_life_sec=self._resolve_recency_half_life(active)
+        )
 
     def assemble_batch(
         self,
@@ -84,6 +102,7 @@ class SwapEventWindowService:
         """Assemble features for a batch of stations with exact single-station invariance."""
         active = snapshot or self._schema_service.current_snapshot()
         window = self.build_window_spec(request_ts=request_ts, window_sec=window_sec, snapshot=active)
+        half_life = self._resolve_recency_half_life(active)
         bridged = self._schema_service.bridge_batch(raw_events, snapshot=active)
         fence_report = self._fence_service.fence_batch(
             station_zones=station_zones,
@@ -98,7 +117,9 @@ class SwapEventWindowService:
         empty_list: list[str] = []
         for station_id in sorted(fence_report.slices_by_station):
             slc = fence_report.slices_by_station[station_id]
-            assembled = self._aggregator.aggregate_station_slice(slc, window)
+            assembled = self._aggregator.aggregate_station_slice(
+                slc, window, recency_half_life_sec=half_life
+            )
             features_by_station[station_id] = assembled
             total_dedup += assembled.dedup_dropped_count
             if assembled.bucket_empty:
@@ -113,6 +134,7 @@ class SwapEventWindowService:
             total_dedup_dropped=total_dedup,
             total_leaked_blocked=fence_report.total_leaked_blocked,
             empty_stations=tuple(empty_list),
+            recency_decay_half_life_sec=half_life,
         )
 
     def partition_adjacent_windows(

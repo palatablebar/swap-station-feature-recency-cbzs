@@ -39,9 +39,14 @@ class PointInTimeGuard:
             )
 
         effective_cutoff = decision_ts + max(0, self._config.max_allowed_clock_skew_sec)
+        # Late telemetry (past event_ts, backfilled over the network) is tolerated while
+        # its availability lands inside the grace window; anything beyond the grace
+        # cutoff is blocked and booked separately from genuine future leakage.
+        late_label_cutoff = effective_cutoff + max(0, self._config.late_arrival_grace_sec)
         admitted: list[BridgedSwapRecord] = []
         violations: list[LeakageViolation] = []
         dropped_stale = 0
+        grace_admitted = 0
 
         for record in events:
             if record.station_id != station_id:
@@ -73,18 +78,23 @@ class PointInTimeGuard:
                 self._config.require_label_available_before_decision
                 and record.label_available_ts > effective_cutoff
             ):
-                violations.append(
-                    LeakageViolation(
-                        event_id=record.event_id,
-                        station_id=station_id,
-                        event_ts=record.event_ts,
-                        label_available_ts=record.label_available_ts,
-                        decision_ts=decision_ts,
-                        reason="future_label_available_ts",
-                        future_delta_sec=record.label_available_ts - decision_ts,
+                if record.label_available_ts > late_label_cutoff:
+                    violations.append(
+                        LeakageViolation(
+                            event_id=record.event_id,
+                            station_id=station_id,
+                            event_ts=record.event_ts,
+                            label_available_ts=record.label_available_ts,
+                            decision_ts=decision_ts,
+                            reason="future_label_available_ts",
+                            future_delta_sec=record.label_available_ts - decision_ts,
+                        )
                     )
-                )
-                continue
+                    continue
+                # Within the late-arrival grace window: a genuine past reading that
+                # merely arrived late. Admit it so grace-period genuine orders are
+                # not squeezed out, and count it explicitly for reconciliation.
+                grace_admitted += 1
 
             if record.event_ts < window_start:
                 dropped_stale += 1
@@ -112,6 +122,7 @@ class PointInTimeGuard:
             dropped_stale_count=dropped_stale,
             bucket_empty=bucket_empty,
             safe_empty_defaults=safe_defaults,
+            grace_period_admitted_count=grace_admitted,
         )
 
     def evaluate_batch(
@@ -134,6 +145,9 @@ class PointInTimeGuard:
         total_admitted = 0
         total_blocked = 0
         total_stale = 0
+        total_future_leakage = 0
+        total_late_arrival = 0
+        total_grace_admitted = 0
         empty_ids: list[str] = []
 
         for station_id in sorted(grouped):
@@ -149,6 +163,9 @@ class PointInTimeGuard:
             total_admitted += slc.admitted_count
             total_blocked += slc.leaked_blocked_count
             total_stale += slc.dropped_stale_count
+            total_future_leakage += slc.future_leakage_blocked_count
+            total_late_arrival += slc.late_arrival_blocked_count
+            total_grace_admitted += slc.grace_period_admitted_count
             if slc.bucket_empty:
                 empty_ids.append(station_id)
 
@@ -163,11 +180,16 @@ class PointInTimeGuard:
             total_leaked_blocked=total_blocked,
             total_stale_dropped=total_stale,
             empty_station_ids=tuple(empty_ids),
+            total_future_leakage_blocked=total_future_leakage,
+            total_late_arrival_blocked=total_late_arrival,
+            total_grace_period_admitted=total_grace_admitted,
+            late_arrival_grace_sec=max(0, self._config.late_arrival_grace_sec),
         )
 
     def verify_zero_leakage(self, slc: FencedStationSlice) -> bool:
         """Post-condition check verifying no admitted event crosses the decision timestamp."""
         cutoff = slc.decision_ts + max(0, self._config.max_allowed_clock_skew_sec)
+        late_label_cutoff = cutoff + max(0, self._config.late_arrival_grace_sec)
         for rec in slc.admitted_events:
             if self._config.allow_boundary_equal:
                 if rec.event_ts > cutoff:
@@ -175,7 +197,10 @@ class PointInTimeGuard:
             else:
                 if rec.event_ts >= cutoff:
                     return False
-            if self._config.require_label_available_before_decision and rec.label_available_ts > cutoff:
+            if (
+                self._config.require_label_available_before_decision
+                and rec.label_available_ts > late_label_cutoff
+            ):
                 return False
             if rec.event_ts < slc.window_start:
                 return False

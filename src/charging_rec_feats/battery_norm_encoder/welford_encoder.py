@@ -54,6 +54,10 @@ class WelfordNormEncoder:
         self._config = config
         self._accumulators: dict[str, _WelfordAccumulator] = {}
 
+    def reset(self) -> None:
+        """Clear all accumulated reference statistics (idempotent re-fit support)."""
+        self._accumulators.clear()
+
     def fit_observations(self, feature_rows: Iterable[Mapping[str, float]]) -> dict[str, WelfordMetricState]:
         """Update Welford statistics using in-bounds finite reference observations."""
         for row in feature_rows:

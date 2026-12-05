@@ -56,6 +56,8 @@ class StationWindowFeatures:
     auxiliary_stats: dict[str, float] = field(default_factory=dict)
     bridged_event_count: int = 0
     feature_fingerprint: str = ""
+    weighting_mode: str = "uniform"
+    recency_decay_half_life_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +76,8 @@ class StationWindowFeatures:
             "auxiliary_stats": dict(self.auxiliary_stats),
             "bridged_event_count": self.bridged_event_count,
             "feature_fingerprint": self.feature_fingerprint,
+            "weighting_mode": self.weighting_mode,
+            "recency_decay_half_life_sec": self.recency_decay_half_life_sec,
         }
 
 
@@ -89,6 +93,7 @@ class WindowBatchResult:
     total_dedup_dropped: int
     total_leaked_blocked: int
     empty_stations: tuple[str, ...]
+    recency_decay_half_life_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +104,7 @@ class WindowBatchResult:
             "total_dedup_dropped": self.total_dedup_dropped,
             "total_leaked_blocked": self.total_leaked_blocked,
             "empty_stations": list(self.empty_stations),
+            "recency_decay_half_life_sec": self.recency_decay_half_life_sec,
             "stations": {
                 sid: feat.to_dict() for sid, feat in sorted(self.station_features.items())
             },

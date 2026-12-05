@@ -36,6 +36,42 @@ def _deterministic_percentile(sorted_vals: Sequence[float], ratio: float) -> flo
     return round(float(sorted_vals[lo]) * (1.0 - weight) + float(sorted_vals[hi]) * weight, 6)
 
 
+def resolve_weighting_mode(recency_half_life_sec: float) -> str:
+    """Return the in-window metric weighting mode for a decay half-life setting."""
+    return "exp_recency_decay" if float(recency_half_life_sec) > 0.0 else "uniform"
+
+
+def _recency_weighted_mean(
+    pairs: Sequence[tuple[float, float]],
+    recency_half_life_sec: float,
+) -> float:
+    """Exponential recency-decay weighted mean over (value, age_sec) pairs.
+
+    Weights follow ``2 ** (-(age - min_age) / half_life)`` so the freshest reading
+    weighs 1.0 and older readings decay by half every ``half_life_sec`` seconds.
+    Shifting ages by the minimum keeps the newest weight at 1.0, which is
+    mathematically identical for the weighted mean while avoiding float
+    underflow for very old samples. ``half_life_sec <= 0`` degrades to the
+    classic uniform mean.
+    """
+    if not pairs:
+        return 0.0
+    half_life = float(recency_half_life_sec)
+    if half_life <= 0.0:
+        return round(sum(v for v, _ in pairs) / len(pairs), 6)
+    min_age = min(age for _, age in pairs)
+    weighted_sum = 0.0
+    weight_total = 0.0
+    for value, age in pairs:
+        weight = math.pow(2.0, -(max(0.0, age - min_age) / half_life))
+        weighted_sum += value * weight
+        weight_total += weight
+    if weight_total <= 0.0 or not math.isfinite(weight_total):
+        # Defensive fallback: degenerate weights must never divide by zero.
+        return round(sum(v for v, _ in pairs) / len(pairs), 6)
+    return round(weighted_sum / weight_total, 6)
+
+
 def _compute_feature_fingerprint(payload: dict[str, object]) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -72,8 +108,18 @@ class HalfOpenWindowAggregator:
         self,
         fenced_slice: FencedStationSlice,
         window: WindowSpec,
+        recency_half_life_sec: float = 0.0,
     ) -> StationWindowFeatures:
-        """Pure per-station aggregation ensuring identical output in single vs batch mode."""
+        """Pure per-station aggregation ensuring identical output in single vs batch mode.
+
+        In-window canonical metrics are averaged with generation-bound exponential
+        recency decay when ``recency_half_life_sec > 0`` (fresh readings dominate so
+        nascent congestion is not dragged down by stale samples) and with the classic
+        uniform mean otherwise. Weights depend only on ``event_ts`` relative to the
+        window end, never on arrival order, preserving single/batch invariance.
+        """
+        half_life = float(recency_half_life_sec)
+        weighting_mode = resolve_weighting_mode(half_life)
         filtered, dedup_dropped = self.filter_half_open(fenced_slice.admitted_events, window)
 
         if not filtered:
@@ -97,6 +143,8 @@ class HalfOpenWindowAggregator:
                     "generation": fenced_slice.schema_generation,
                     "param_digest": fenced_slice.param_digest,
                     "bucket_empty": True,
+                    "weighting_mode": weighting_mode,
+                    "recency_decay_half_life_sec": half_life,
                     "canonical": canonical,
                 }
             )
@@ -116,31 +164,34 @@ class HalfOpenWindowAggregator:
                 auxiliary_stats=aux,
                 bridged_event_count=0,
                 feature_fingerprint=fingerprint,
+                weighting_mode=weighting_mode,
+                recency_decay_half_life_sec=half_life,
             )
 
-        buckets: dict[str, list[float]] = {name: [] for name in CANONICAL_FEATURE_ORDER}
+        buckets: dict[str, list[tuple[float, float]]] = {name: [] for name in CANONICAL_FEATURE_ORDER}
         bridged_count = 0
         for rec in filtered:
             if rec.bridged_fields:
                 bridged_count += 1
+            age_sec = float(window.end_ts - rec.event_ts)
             for name in CANONICAL_FEATURE_ORDER:
                 if name in rec.metrics:
-                    buckets[name].append(float(rec.metrics[name]))
+                    buckets[name].append((float(rec.metrics[name]), age_sec))
 
         canonical_features: dict[str, float] = {}
         for name in CANONICAL_FEATURE_ORDER:
             series = buckets[name]
             if not series:
                 canonical_features[name] = 0.0
-            elif any(not math.isfinite(val) for val in series):
+            elif any(not math.isfinite(val) for val, _ in series):
                 # Preserve non-finite anomaly explicitly so downstream OOD guard (M4) catches it.
-                canonical_features[name] = next(val for val in series if not math.isfinite(val))
+                canonical_features[name] = next(val for val, _ in series if not math.isfinite(val))
             else:
-                canonical_features[name] = round(sum(series) / len(series), 6)
+                canonical_features[name] = _recency_weighted_mean(series, half_life)
 
-        bays_series = [v for v in buckets["full_charged_bays"] if math.isfinite(v)]
-        queue_series = [v for v in buckets["queue_length"] if math.isfinite(v)]
-        wait_series = sorted(v for v in buckets["queue_wait_sec"] if math.isfinite(v))
+        bays_series = [v for v, _ in buckets["full_charged_bays"] if math.isfinite(v)]
+        queue_series = [v for v, _ in buckets["queue_length"] if math.isfinite(v)]
+        wait_series = sorted(v for v, _ in buckets["queue_wait_sec"] if math.isfinite(v))
 
         bays_mean = canonical_features["full_charged_bays"]
         queue_mean = canonical_features["queue_length"]
@@ -168,6 +219,8 @@ class HalfOpenWindowAggregator:
                 "generation": fenced_slice.schema_generation,
                 "param_digest": fenced_slice.param_digest,
                 "bucket_empty": False,
+                "weighting_mode": weighting_mode,
+                "recency_decay_half_life_sec": half_life,
                 "event_ids": [rec.event_id for rec in filtered],
                 "canonical": {
                     k: (str(v) if not math.isfinite(v) else v) for k, v in canonical_features.items()
@@ -191,6 +244,8 @@ class HalfOpenWindowAggregator:
             auxiliary_stats=aux_stats,
             bridged_event_count=bridged_count,
             feature_fingerprint=fingerprint,
+            weighting_mode=weighting_mode,
+            recency_decay_half_life_sec=half_life,
         )
 
     def split_adjacent_windows(

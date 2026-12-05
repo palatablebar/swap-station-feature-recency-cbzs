@@ -115,6 +115,73 @@ class TestLeakageTimeFence(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fence_svc.fence_station("ST-01", "zone-chaoyang-cbd", [], 2000, 2000, self.snapshot)
 
+    def test_late_arrival_within_grace_admitted_and_counted(self) -> None:
+        """network-backfilled reading inside the grace window is a genuine order: admitted + counted."""
+        evolved = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"late_arrival_grace_sec": 120},
+            updated_at=2000,
+        )
+        records = [
+            self._bridged("on-time", "ST-01", 1500, label_ts=1520),
+            self._bridged("backfill-in-grace", "ST-01", 1900, label_ts=2060),
+        ]
+        slc = self.fence_svc.fence_station("ST-01", "zone-chaoyang-cbd", records, 1100, 2000, evolved)
+        self.assertEqual([r.event_id for r in slc.admitted_events], ["on-time", "backfill-in-grace"])
+        self.assertEqual(slc.grace_period_admitted_count, 1)
+        self.assertEqual(slc.leaked_blocked_count, 0)
+        self.assertTrue(self.fence_svc.assert_zero_leakage(slc, evolved))
+
+    def test_late_arrival_beyond_grace_blocked_and_booked_separately_from_future_leakage(self) -> None:
+        """telemetry arriving past the grace cutoff is excluded from the mean and booked
+        as late arrival, not as future leakage."""
+        evolved = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"late_arrival_grace_sec": 60},
+            updated_at=2000,
+        )
+        records = [
+            self._bridged("valid", "ST-01", 1500),
+            self._bridged("backfill-beyond-grace", "ST-01", 1900, label_ts=2090),
+            self._bridged("future-event", "ST-01", 2100),
+        ]
+        slc = self.fence_svc.fence_station("ST-01", "zone-chaoyang-cbd", records, 1100, 2000, evolved)
+        self.assertEqual([r.event_id for r in slc.admitted_events], ["valid"])
+        self.assertEqual(slc.leaked_blocked_count, 2)
+        self.assertEqual(slc.late_arrival_blocked_count, 1)
+        self.assertEqual(slc.future_leakage_blocked_count, 1)
+        reasons = {v.event_id: v.reason for v in slc.violations}
+        self.assertEqual(reasons["backfill-beyond-grace"], "future_label_available_ts")
+        self.assertEqual(reasons["future-event"], "future_event_ts")
+
+    def test_batch_report_splits_late_arrival_from_future_leakage_totals(self) -> None:
+        evolved = self.schema_svc.evolve_generation(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"late_arrival_grace_sec": 60},
+            updated_at=2000,
+        )
+        records = [
+            self._bridged("ok", "ST-A", 1500),
+            self._bridged("late-beyond", "ST-A", 1950, label_ts=2070),
+            self._bridged("future", "ST-B", 2300),
+            self._bridged("grace-ok", "ST-B", 1950, label_ts=2030),
+        ]
+        report = self.fence_svc.fence_batch(
+            station_zones={"ST-A": "zone-chaoyang-cbd", "ST-B": "zone-haidian-tech"},
+            events=records,
+            window_start=1100,
+            decision_ts=2000,
+            snapshot=evolved,
+        )
+        self.assertEqual(report.total_leaked_blocked, 2)
+        self.assertEqual(report.total_late_arrival_blocked, 1)
+        self.assertEqual(report.total_future_leakage_blocked, 1)
+        self.assertEqual(report.total_grace_period_admitted, 1)
+        self.assertEqual(report.late_arrival_grace_sec, 60)
+
 
 if __name__ == "__main__":
     unittest.main()

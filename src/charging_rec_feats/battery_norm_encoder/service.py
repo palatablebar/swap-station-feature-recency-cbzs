@@ -28,7 +28,14 @@ class BatteryNormEncoderService:
         self,
         reference_rows: Iterable[Mapping[str, float]],
     ) -> dict[str, WelfordMetricState]:
-        """Fit or update Welford reference statistics from clean baseline observations."""
+        """Re-fit Welford reference statistics from clean baseline observations.
+
+        Idempotent: the accumulators are reset first, so re-building the same fixed
+        sample payload in one pipeline process reproduces the identical reference
+        distribution (and therefore identical normalized scores and ranking) instead
+        of silently double-counting the reference history.
+        """
+        self._encoder.reset()
         return self._encoder.fit_observations(reference_rows)
 
     def fit_from_window_features(

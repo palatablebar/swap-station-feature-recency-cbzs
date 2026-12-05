@@ -41,8 +41,10 @@ core.swap_wal_db (SQLite WAL + 原子 JSON 落盘)
 ## 3. 时间窗与点时序因果约束
 
 1. **半开窗口**：对请求时刻 `request_ts` 与窗口时长 `window_sec`，聚合区间严格为 `[request_ts - window_sec, request_ts)`，即 `window_start <= event_ts < request_ts`。
-2. **未来事件阻断**：任何 `event_ts >= request_ts` 或 `label_available_ts > request_ts` 的事件必须被 `leakage_time_fence` 拦截并记入 `LeakageViolation`，严禁进入窗口聚合与排序打分。
+2. **未来事件阻断**：任何 `event_ts >= request_ts` 或 `label_available_ts > request_ts + late_arrival_grace_sec` 的事件必须被 `leakage_time_fence` 拦截并记入 `LeakageViolation`，严禁进入窗口聚合与排序打分。
 3. **单条/拼批不变性**：单站聚合只读取本站通过点时序栅栏的规范事件列表，按 `(event_ts, event_id)` 确定性排序，禁止在聚合阶段引入跨站统计量或可变全局状态。
+4. **近因衰减加权**：窗内规范指标均值按指数近因衰减加权 `w_i = 2^(-(request_ts - event_ts_i) / recency_decay_half_life_sec)`（`half_life_sec <= 0` 时退化为等权平均）；半衰期与宽限均登记在算子世代 `operator_params` 中，随特征世代 CAS 演进生效并计入 `param_digest` 与缓存键。
+5. **迟到遥测宽限与分账**：`event_ts < request_ts` 但 `request_ts < label_available_ts <= request_ts + late_arrival_grace_sec` 的迟到补传事件视为宽限内真单予以放行并计入 `grace_period_admitted`；越过宽限的迟到事件不得进入均值，记为迟到账（`late_arrival_blocked`），在对账与血缘台账中与未来泄漏账（`future_leakage_blocked`）分列。
 
 ## 4. 四级冷启与离线兜底策略
 
@@ -63,7 +65,7 @@ core.swap_wal_db (SQLite WAL + 原子 JSON 落盘)
 - `schema_active_state`：单例行（`singleton_id = 1`），通过 `WHERE singleton_id = 1 AND generation = ?` 执行 CAS 乐观锁更新。
 - `schema_generation_history`：全量算子世代演进审计历史。
 - `edge_feature_cache`：主键为绑定 `(station_id, window_start, window_end, schema_generation, param_digest, policy_hash)` 的复合摘要键，状态为 `ACTIVE` / `INVALIDATED` / `EXPIRED`。
-- `feature_lineage_journal`：记录每批次对账结果（零泄漏检查、世代一致检查、缓存一致检查、有限值检查）、`payload_digest` 及原子导出文件路径。
+- `feature_lineage_journal`：记录每批次对账结果（零泄漏检查、世代一致检查、缓存一致检查、有限值检查）、`payload_digest` 及原子导出文件路径；迟到与未来泄漏分账列 `future_leakage_blocked` / `late_arrival_blocked` / `grace_period_admitted`（存量库经 `ALTER TABLE` 迁移补列，默认 0）。
 
 ### 5.2 HTTP 诊断与服务接口
 

@@ -40,6 +40,8 @@ class StationSchemaEvolverService:
             "min_variance_floor": float(norm_cfg.get("min_variance_floor", 1e-9)),
             "strict_half_open": bool(window_cfg.get("strict_half_open", True)),
             "allow_boundary_equal": bool(fence_cfg.get("allow_boundary_equal", False)),
+            "recency_decay_half_life_sec": float(window_cfg.get("recency_decay_half_life_sec", 0.0)),
+            "late_arrival_grace_sec": int(fence_cfg.get("late_arrival_grace_sec", 0)),
             "policy_version": str(self._policy.get("policy_version", "2026.12-swap-v2")),
         }
         self._registry.ensure_initialized(

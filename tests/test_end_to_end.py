@@ -262,6 +262,158 @@ class TestEndToEndPipeline(unittest.TestCase):
         self.assertEqual(r1["recommendations"], r2["recommendations"])
         self.assertEqual(r1["lineage"]["payload_digest"], r2["lineage"]["payload_digest"])
 
+    def test_fixed_sample_rebuild_ranking_matches_lineage(self) -> None:
+        """rebuilding the fixed sample in one process reproduces identical ranking and lineage."""
+        payload = json.loads(self.normal_path.read_text(encoding="utf-8"))
+        pipeline = SwapFeaturePipeline(
+            db_path=self.tmp_dir / "rebuild.sqlite3", export_dir=self.tmp_dir / "rebuild_exports"
+        )
+        run1 = pipeline.build_feature_batch(payload, use_cache=False, export=True)
+        run2 = pipeline.build_feature_batch(payload, use_cache=False, export=True)
+
+        rank1 = [item["station_id"] for item in run1["recommendations"]]
+        rank2 = [item["station_id"] for item in run2["recommendations"]]
+        self.assertEqual(rank1, rank2)
+        self.assertEqual(run1["lineage"]["payload_digest"], run2["lineage"]["payload_digest"])
+        # Ranking emitted to the caller and ranking booked into the lineage ledger must agree.
+        self.assertEqual(rank1, run1["lineage"]["summary"]["ranked_station_ids"])
+        self.assertEqual(rank2, run2["lineage"]["summary"]["ranked_station_ids"])
+        verified, note = pipeline.journal_service.verify_export(payload["batch_id"])
+        self.assertTrue(verified, note)
+
+    def test_degraded_late_arrival_booked_separately_from_future_leakage(self) -> None:
+        """degraded sample: retro-labeled backfill (90s late > 60s grace) is booked as late
+        arrival while the future event is booked as future leakage."""
+        payload = json.loads(self.degraded_path.read_text(encoding="utf-8"))
+        pipeline = SwapFeaturePipeline(db_path=self.tmp_dir / "late_split.sqlite3")
+        result = pipeline.build_feature_batch(payload, use_cache=False, export=False)
+        recon = result["reconciliation"]
+        self.assertTrue(recon["reconciled_ok"])
+        self.assertEqual(recon["future_leakage_blocked"], 1)
+        self.assertEqual(recon["late_arrival_blocked"], 1)
+        self.assertEqual(recon["leaked_events_blocked"], 2)
+        self.assertEqual(recon["grace_period_admitted"], 0)
+
+    def test_recency_decay_follows_generation_and_forces_cache_recompute(self) -> None:
+        """tightening the decay half-life via CAS evolution shifts means and invalidates cache."""
+        payload = json.loads(self.normal_path.read_text(encoding="utf-8"))
+        pipeline = SwapFeaturePipeline(db_path=self.tmp_dir / "decay_gen.sqlite3")
+        run1 = pipeline.build_feature_batch(payload, use_cache=True, export=False)
+        self.assertEqual(run1["schema"]["operator_params"]["recency_decay_half_life_sec"], 300.0)
+        cy1_g1 = next(r for r in run1["recommendations"] if r["station_id"] == "ST-CY-001")
+        self.assertAlmostEqual(
+            cy1_g1["effective_metrics"]["full_charged_bays"], 10.248051, places=6
+        )
+
+        evolved = pipeline.evolve_schema(
+            expected_generation=1,
+            schema_version="v2.1",
+            operator_params={"recency_decay_half_life_sec": 60},
+            change_note="track congestion onset faster",
+            now_ts=1764842500,
+        )
+        self.assertEqual(evolved["snapshot"]["generation"], 2)
+        self.assertEqual(evolved["cache_sweep"]["invalidated_stale_rows"], 5)
+
+        run2 = pipeline.build_feature_batch(payload, use_cache=True, export=False)
+        self.assertEqual(run2["schema"]["generation"], 2)
+        self.assertEqual(run2["reconciliation"]["cache_hits"], 0)
+        self.assertTrue(run2["reconciliation"]["reconciled_ok"])
+        self.assertNotEqual(run1["schema"]["param_digest"], run2["schema"]["param_digest"])
+        cy1_g2 = next(r for r in run2["recommendations"] if r["station_id"] == "ST-CY-001")
+        self.assertAlmostEqual(
+            cy1_g2["effective_metrics"]["full_charged_bays"], 10.003891, places=6
+        )
+
+    def test_beyond_grace_backfill_cannot_silently_rewrite_built_mean(self) -> None:
+        """a telemetry backfill beyond the grace window must not alter the built window mean."""
+        base_events = [
+            {
+                "event_id": "bf-1",
+                "station_id": "ST-BF",
+                "zone_id": "zone-chaoyang-cbd",
+                "event_ts": 1764841800,
+                "label_available_ts": 1764841830,
+                "full_charged_bays": 10.0,
+                "queue_length": 2.0,
+                "queue_wait_sec": 180.0,
+                "swap_cycle_sec": 220.0,
+                "pack_soh_ratio": 0.93,
+                "grid_load_kw": 400.0,
+            },
+            {
+                "event_id": "bf-2",
+                "station_id": "ST-BF",
+                "zone_id": "zone-chaoyang-cbd",
+                "event_ts": 1764842200,
+                "label_available_ts": 1764842230,
+                "full_charged_bays": 8.0,
+                "queue_length": 4.0,
+                "queue_wait_sec": 300.0,
+                "swap_cycle_sec": 230.0,
+                "pack_soh_ratio": 0.92,
+                "grid_load_kw": 440.0,
+            },
+        ]
+        payload = {
+            "batch_id": "backfill-stability-01",
+            "request_ts": 1764842400,
+            "window_sec": 900,
+            "stations": [
+                {
+                    "station_id": "ST-BF",
+                    "zone_id": "zone-chaoyang-cbd",
+                    "last_heartbeat_ts": 1764842350,
+                }
+            ],
+            "reference_history": [
+                {
+                    "full_charged_bays": 10.0,
+                    "queue_length": 2.0,
+                    "queue_wait_sec": 180.0,
+                    "swap_cycle_sec": 220.0,
+                    "pack_soh_ratio": 0.93,
+                    "grid_load_kw": 400.0,
+                },
+                {
+                    "full_charged_bays": 8.0,
+                    "queue_length": 4.0,
+                    "queue_wait_sec": 300.0,
+                    "swap_cycle_sec": 230.0,
+                    "pack_soh_ratio": 0.92,
+                    "grid_load_kw": 440.0,
+                },
+            ],
+            "events": base_events,
+        }
+        pipeline = SwapFeaturePipeline(db_path=self.tmp_dir / "backfill.sqlite3")
+        run1 = pipeline.build_feature_batch(payload, use_cache=False, export=False)
+
+        backfilled = dict(payload)
+        backfilled["events"] = base_events + [
+            {
+                "event_id": "backfill-late",
+                "station_id": "ST-BF",
+                "zone_id": "zone-chaoyang-cbd",
+                "event_ts": 1764842300,
+                "label_available_ts": 1764842700,
+                "full_charged_bays": 0.0,
+                "queue_length": 40.0,
+                "queue_wait_sec": 3000.0,
+                "swap_cycle_sec": 300.0,
+                "pack_soh_ratio": 0.9,
+                "grid_load_kw": 900.0,
+            }
+        ]
+        run2 = pipeline.build_feature_batch(backfilled, use_cache=False, export=False)
+
+        metrics1 = next(r for r in run1["recommendations"] if r["station_id"] == "ST-BF")["effective_metrics"]
+        metrics2 = next(r for r in run2["recommendations"] if r["station_id"] == "ST-BF")["effective_metrics"]
+        self.assertEqual(metrics1, metrics2)
+        self.assertEqual(run2["reconciliation"]["late_arrival_blocked"], 1)
+        self.assertEqual(run2["reconciliation"]["future_leakage_blocked"], 0)
+        self.assertTrue(run2["reconciliation"]["reconciled_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

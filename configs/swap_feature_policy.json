@@ -5,14 +5,16 @@
     "min_window_sec": 60,
     "max_window_sec": 3600,
     "strict_half_open": true,
-    "dedup_by_event_id": true
+    "dedup_by_event_id": true,
+    "recency_decay_half_life_sec": 300
   },
   "leakage_fence": {
     "allow_boundary_equal": false,
     "require_label_available_before_decision": true,
     "max_allowed_clock_skew_sec": 0,
     "empty_bucket_default_wait_sec": 180.0,
-    "empty_bucket_default_bays": 4.0
+    "empty_bucket_default_bays": 4.0,
+    "late_arrival_grace_sec": 60
   },
   "normalization": {
     "min_variance_floor": 1e-09,
